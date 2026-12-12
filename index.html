@@ -139,43 +139,92 @@ function fromFS(val){
   if("mapValue"in val){const o={};Object.entries(val.mapValue.fields||{}).forEach(([k,v])=>{o[k]=fromFS(v);});return o;}
   return null;
 }
-async function fbGet(){
+// ── LEITURA ──
+// fbRead: {data, updateTime} | {empty:true} | null (erro: NÃO sobrescrever nada)
+async function fbRead(){
   try{
-    const r=await fetch(BASE_URL);
-    if(r.status===404)return{__empty:true};      // documento não existe de fato
+    const r=await fetch(BASE_URL,{cache:"no-store"});
+    if(r.status===404)return{empty:true};         // documento não existe de fato
     if(!r.ok)return null;                         // erro de rede/servidor: NÃO sobrescrever
     const d=await r.json();
-    if(!d.fields)return{__empty:true};            // documento existe mas vazio
-    const o={};Object.entries(d.fields).forEach(([k,v])=>{o[k]=fromFS(v);});return o;
+    if(!d.fields)return{empty:true,updateTime:d.updateTime}; // documento existe mas vazio
+    const o={};Object.entries(d.fields).forEach(([k,v])=>{o[k]=fromFS(v);});
+    return{data:o,updateTime:d.updateTime};
   }catch{return null;}                            // falha de rede: NÃO sobrescrever
 }
-async function fbSet(data){
+async function fbGet(){
+  const r=await fbRead();
+  if(!r)return null;
+  if(r.empty)return{__empty:true};
+  return r.data;
+}
+// ── ESCRITA ──
+// campos: grava só esses campos; os outros ficam intactos no servidor.
+// updateTime: só grava se o servidor ainda estiver nessa versão; senão devolve conflito.
+// Confere a resposta: só é "ok" se o Firestore confirmou.
+async function fbWrite(data,{campos,updateTime,naoExiste}={}){
   try{
-    const f={};Object.entries(data).forEach(([k,v])=>{f[k]=toFS(v);});
-    await fetch(BASE_URL,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({fields:f})});
-    // ── BACKUP LOCAL ──
-    try{localStorage.setItem("poker-bullying-backup",JSON.stringify(data));localStorage.setItem("poker-bullying-backup-ts",new Date().toISOString());}catch(e){}
-    // ── SNAPSHOT FIRESTORE (últimos 10) ──
-    try{
-      const snapId=new Date().toISOString().replace(/[:.]/g,"-").slice(0,19);
-      const snapURL=`https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/poker/backup_${snapId}`;
-      fetch(snapURL,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({fields:f})}).catch(()=>{});
-    }catch(e){}
-    return true;
-  }catch{return false;}
+    const f={};(campos||Object.keys(data)).forEach(k=>{if(data[k]!==undefined)f[k]=toFS(data[k]);});
+    const q=(campos||[]).map(k=>"updateMask.fieldPaths="+k);
+    if(updateTime)q.push("currentDocument.updateTime="+encodeURIComponent(updateTime));
+    else if(naoExiste)q.push("currentDocument.exists=false");
+    const r=await fetch(BASE_URL+(q.length?"?"+q.join("&"):""),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({fields:f})});
+    if(r.ok){const d=await r.json().catch(()=>({}));return{ok:true,updateTime:d.updateTime};}
+    const st=(await r.json().catch(()=>({})))?.error?.status||"";
+    return{ok:false,conflito:st==="FAILED_PRECONDITION"||st==="ALREADY_EXISTS"||st==="ABORTED"};
+  }catch{return{ok:false};}
+}
+// ── BACKUP LOCAL ──
+function salvarBackupLocal(data){
+  try{localStorage.setItem("poker-bullying-backup",JSON.stringify(data));localStorage.setItem("poker-bullying-backup-ts",new Date().toISOString());}catch(e){}
+}
+// Grava o documento inteiro. Só para: restaurar backup local na abertura,
+// estado inicial e Nova Temporada. O dia a dia usa fbSalvar (abaixo).
+async function fbSet(data){
+  const res=await fbWrite(data);
+  if(res.ok)salvarBackupLocal(data);
+  return res.ok;
 }
 // ── TRAVA DE SEGURANÇA ──
-function fbSetSafe(newData,oldData){
-  if(!oldData||!oldData.sessions)return fbSet(newData);
+function fbSetSafe(newData,oldData,opts){
+  if(!oldData||!oldData.sessions)return fbWrite(newData,opts);
   const oldLen=(oldData.sessions||[]).length;
   const newLen=(newData.sessions||[]).length;
   // Se vai reduzir mais de 50% das partidas e tinha pelo menos 4, bloqueia
   if(oldLen>=4&&newLen<oldLen*0.5){
     const msg=`⚠️ TRAVA DE SEGURANÇA\n\nEssa operação reduziria de ${oldLen} para ${newLen} partidas.\nIsso parece um erro. Operação bloqueada.\n\nSe for intencional (ex: nova temporada), use a página Nova Temporada.`;
     alert(msg);
-    return Promise.resolve(false);
+    return Promise.resolve({ok:false,bloqueado:true});
   }
-  return fbSet(newData);
+  return fbWrite(newData,opts);
+}
+// ── GRAVAÇÃO SEGURA ──
+// Cada alteração é uma função prev=>next. Lê o servidor AGORA, aplica a alteração
+// sobre esses dados e grava exigindo essa mesma versão (currentDocument.updateTime).
+// Se outro aparelho gravou no meio, o Firestore recusa e repetimos com os dados novos.
+// Assim um aparelho com dados velhos nunca apaga o que outro salvou.
+// Não grava o timer: ele tem gravação própria (fbSalvarTimer).
+const CAMPOS_DADOS=["sessions","players","poteFinal","historico","temporada"];
+async function fbSalvar(fn){
+  for(let i=0;i<5;i++){
+    const atual=await fbRead();
+    if(!atual)return{ok:false};                   // sem conexão: não grava nada
+    const prev=atual.data||null;
+    let next;
+    try{next=fn(prev);}catch{return{ok:false,vazio:true};} // servidor vazio: só restaurar backup funciona
+    const res=await fbSetSafe(next,prev,{campos:CAMPOS_DADOS,updateTime:atual.updateTime,naoExiste:!atual.updateTime});
+    if(res.ok){
+      const salvo={...next,timer:prev?prev.timer:next.timer};
+      salvarBackupLocal(salvo);
+      return{ok:true,data:salvo};
+    }
+    if(!res.conflito)return res;                  // erro de rede ou trava: para aqui
+  }
+  return{ok:false};
+}
+// Timer: grava SÓ o campo timer. Nunca toca nas partidas.
+function fbSalvarTimer(timer){
+  return fbWrite({timer},{campos:["timer"]});
 }
 // ── RESTAURAR DO BACKUP LOCAL ──
 function getLocalBackup(){
@@ -1865,6 +1914,11 @@ function App(){
   const [loadError,setLoadError]=useState(false);
   const [saving,setSaving]=useState(false);
   const [showLogin,setShowLogin]=useState(false);
+  const [naoSalvou,setNaoSalvou]=useState(false);
+  const filaRef=React.useRef([]);      // alterações ainda não confirmadas pelo servidor
+  const gravandoRef=React.useRef(false);
+  const dataRef=React.useRef(null);
+  dataRef.current=data;
 
   useEffect(()=>{(async()=>{
     let r=await fbGet();
@@ -1913,16 +1967,52 @@ function App(){
     return()=>clearInterval(poll);
   },[page]);
 
-  const update=async patch=>{
-    setSaving(true);
-    setData(prev=>{
-      const next=typeof patch==="function"?patch(prev):{...prev,...patch};
-      fbSetSafe(next,prev).then(ok=>{
-        setSaving(false);
-        if(!ok)setData(prev); // rollback se trava bloqueou
-      });
-      return next;
-    });
+  // ── FILA DE GRAVAÇÃO ──
+  // A tela muda na hora; a gravação roda em seguida, uma de cada vez, sempre
+  // sobre os dados atuais do servidor (fbSalvar). Se falhar, a alteração fica
+  // na fila e aparece o aviso "NÃO SALVOU" com botão para tentar de novo.
+  const salvarFila=async()=>{
+    if(gravandoRef.current)return;
+    gravandoRef.current=true;setSaving(true);setNaoSalvou(false);
+    while(filaRef.current.length){
+      const lote=filaRef.current.slice();
+      const res=await fbSalvar(prev=>lote.reduce((s,fn)=>fn(s),prev));
+      if(res.ok){
+        filaRef.current=filaRef.current.slice(lote.length);
+        setData(filaRef.current.reduce((s,fn)=>fn(s),res.data));
+        continue;
+      }
+      if(res.bloqueado||res.vazio){ // trava ou servidor vazio: descarta e volta aos dados do servidor
+        filaRef.current=[];
+        if(res.vazio)alert("O banco de dados está VAZIO. Nada foi gravado.\n\nUse a página Backup para restaurar.");
+        const r=await fbGet();if(r&&!r.__empty)setData(r);
+      }else{
+        setNaoSalvou(true);
+      }
+      break;
+    }
+    gravandoRef.current=false;setSaving(false);
+  };
+  useEffect(()=>{
+    const f=()=>{if(filaRef.current.length)salvarFila();};
+    window.addEventListener("online",f);
+    return()=>window.removeEventListener("online",f);
+  },[]);
+
+  const update=patch=>{
+    const fn=typeof patch==="function"?patch:(prev=>({...prev,...patch}));
+    filaRef.current.push(fn);
+    setData(prev=>fn(prev));
+    salvarFila();
+  };
+
+  // Timer: qualquer pessoa pode mexer, mas só o campo timer é gravado.
+  const updateTimer=patch=>{
+    const fn=typeof patch==="function"?patch:(prev=>({...prev,...patch}));
+    const timer=fn(dataRef.current||{}).timer;
+    if(!timer)return;
+    setData(prev=>({...prev,timer}));
+    fbSalvarTimer(timer);
   };
 
   const handleEditSession=updated=>{
@@ -1962,6 +2052,10 @@ function App(){
   ];
 
   return(<div style={{display:"flex",minHeight:"100vh",background:BG,fontFamily:"'Arial Black',Arial,sans-serif",color:"#000",fontSize:13}}>
+    {naoSalvou&&<div style={{position:"fixed",top:0,left:0,right:0,zIndex:300,background:"#F97B6B",borderBottom:B,padding:"10px 14px",paddingTop:"max(10px, env(safe-area-inset-top))",display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}>
+      <div style={{fontSize:12,fontWeight:900,textTransform:"uppercase"}}>⚠️ NÃO SALVOU no servidor. Verifique a internet e não feche o app.</div>
+      <button style={nb.btn("#fff")} onClick={salvarFila}>↻ Tentar de novo</button>
+    </div>}
     <aside className="sidebar" style={{width:215,flexShrink:0,background:"#000",borderRight:B,display:"flex",flexDirection:"column",position:"sticky",top:0,height:"100vh",overflow:"hidden"}}>
       <div style={{padding:"14px 14px 10px",borderBottom:"3px solid #333",flexShrink:0}}>
         <div style={{background:"#111",border:"3px solid #333",borderRadius:R,padding:"10px",marginBottom:8,textAlign:"center",boxShadow:"3px 3px 0 #333"}}>
@@ -1995,13 +2089,13 @@ function App(){
       {page==="partidas"&&<PagePartidas sessions={sessions} isAdmin={isAdmin} onDelete={id=>{update(prev=>{const s=prev.sessions.find(x=>x.id===id);return{...prev,sessions:prev.sessions.filter(x=>x.id!==id),poteFinal:Math.max(0,prev.poteFinal-(s?.poteFinalVal||0))};});}} onEdit={handleEditSession}/>}
       {page==="pote"&&<PagePote poteFinal={poteFinal} isAdmin={isAdmin} onEdit={v=>update(prev=>({...prev,poteFinal:v}))}/>}
       {page==="campeoes"&&<PageCampeoes standings={standings} poteFinal={poteFinal} historico={historico} temporada={temporada}/>}
-      {page==="jogadores"&&<PageJogadores players={players} isAdmin={isAdmin} onAdd={name=>update(prev=>({...prev,players:[...prev.players,name]}))}/>}
+      {page==="jogadores"&&<PageJogadores players={players} isAdmin={isAdmin} onAdd={name=>update(prev=>prev.players.includes(name)?prev:({...prev,players:[...prev.players,name]}))}/>}
       {page==="auditoria"&&<PageAuditoria sessions={sessions} players={players}/>}
-      {page==="timer"&&<PageTimer timer={data.timer} onUpdate={update}/>}
+      {page==="timer"&&<PageTimer timer={data.timer} onUpdate={updateTimer}/>}
       {page==="cuia"&&<PageCuia/>}
       {page==="backup"&&isAdmin&&<PageBackup data={data} onRestore={novo=>{update(()=>novo);}}/>}
-      {page==="nova"&&isAdmin&&<PageNova players={players} onSave={sess=>{update(prev=>({...prev,sessions:[...prev.sessions,sess],poteFinal:prev.poteFinal+(sess.poteFinalVal||0)}));setPage("partidas");}}/>}
-      {page==="temporada"&&isAdmin&&<PageTemporada data={data} standings={standings} poteFinal={poteFinal} onConfirm={novoState=>{setSaving(true);setData(novoState);fbSet(novoState).then(()=>setSaving(false));try{localStorage.removeItem("poker-bullying-backup");localStorage.removeItem("poker-bullying-backup-ts");}catch(e){}setPage("home");}}/>}
+      {page==="nova"&&isAdmin&&<PageNova players={players} onSave={sess=>{update(prev=>prev.sessions.some(s=>s.id===sess.id)?prev:({...prev,sessions:[...prev.sessions,sess],poteFinal:prev.poteFinal+(sess.poteFinalVal||0)}));setPage("partidas");}}/>}
+      {page==="temporada"&&isAdmin&&<PageTemporada data={data} standings={standings} poteFinal={poteFinal} onConfirm={novoState=>{setSaving(true);setData(novoState);fbSet(novoState).then(ok=>{setSaving(false);if(!ok)alert("NÃO SALVOU a nova temporada no servidor.\n\nVerifique a internet e tente de novo.");});try{localStorage.removeItem("poker-bullying-backup");localStorage.removeItem("poker-bullying-backup-ts");}catch(e){}setPage("home");}}/>}
     </main>
 
     {/* ── MOBILE BOTTOM NAV ── */}
