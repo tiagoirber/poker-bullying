@@ -147,7 +147,7 @@ function fromFS(val){
 // mesma lista: é lá que a proteção acontece; aqui só libera as telas de admin.
 // O Firebase guarda o login no aparelho e renova o token sozinho.
 // Se o kit do Firebase não carregar, o app segue funcionando para convidados.
-const ADMIN_UIDS=[];
+const ADMIN_UIDS=["JCDMGeiAKFhjLoxigDjnLDIgDQn2"]; // Tiago (conta Google)
 const AUTH_KEY="poker-bullying-auth"; // "1" = admin logado neste aparelho (abre já como admin)
 const fbAuth=(()=>{try{firebase.initializeApp({apiKey:API_KEY,authDomain:`${PROJECT_ID}.firebaseapp.com`,projectId:PROJECT_ID});return firebase.auth();}catch(e){return null;}})();
 const authPronto=fbAuth?new Promise(res=>{const off=fbAuth.onAuthStateChanged(()=>{off();res();});}):Promise.resolve();
