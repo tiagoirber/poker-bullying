@@ -232,7 +232,7 @@ function fbSetSafe(newData,oldData,opts){
   const newLen=(newData.sessions||[]).length;
   // Se vai reduzir mais de 50% das partidas e tinha pelo menos 4, bloqueia
   if(oldLen>=4&&newLen<oldLen*0.5){
-    const msg=`⚠️ TRAVA DE SEGURANÇA\n\nEssa operação reduziria de ${oldLen} para ${newLen} partidas.\nIsso parece um erro. Operação bloqueada.\n\nSe for intencional (ex: nova temporada), use a página Nova Temporada.`;
+    const msg=`⚠️ TRAVA DE SEGURANÇA\n\nEssa operação reduziria de ${oldLen} para ${newLen} partidas.\nIsso parece um erro. Operação bloqueada.\n\nSe for intencional (ex: nova temporada), use a página Encerrar Temporada.`;
     alert(msg);
     return Promise.resolve({ok:false,bloqueado:true});
   }
@@ -315,6 +315,84 @@ function calcBalance(sessions,players){
   });
   Object.keys(d).forEach(p=>{d[p].saldo=d[p].ganhou-d[p].gasto;});
   return Object.entries(d).map(([name,v])=>({name,...v}));
+}
+
+// ── ENCERRAMENTO DA TEMPORADA ──────────────────────────────
+const fmtBR = v => Number(v||0).toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2}); // 4030.7 → "4.030,70"
+const cent = v => Math.round(v*100)/100;
+// Retrato da temporada, gravado em historico ao encerrar. Depois de gravado não muda.
+function resumoTemporada(data){
+  const sessions=data.sessions||[],players=data.players||[];
+  const pote=cent(data.poteFinal||0);
+  const jogou=n=>sessions.filter(s=>(s.present||[]).includes(n)).length;
+  const classificacao=calcStandings(sessions,players)
+    .map(s=>({name:s.name,points:s.points,vitorias:s.vitorias||0,top3:s.top3||0,jogou:jogou(s.name)}))
+    .filter(s=>s.jogou>0||s.points>0);
+  const saldo=calcBalance(sessions,players)
+    .filter(b=>b.name!=="Avulso"&&(b.gasto>0||b.ganhou>0))
+    .map(b=>({name:b.name,gasto:cent(b.gasto),ganhou:cent(b.ganhou),saldo:cent(b.saldo)}))
+    .sort((a,b)=>b.saldo-a.saldo);
+  const premiacao=POTE_FINAL_DIST.map((pct,i)=>classificacao[i]&&{pos:i+1,name:classificacao[i].name,pct,valor:cent(pote*pct)}).filter(Boolean);
+  if(premiacao.length===POTE_FINAL_DIST.length){ // o último absorve o arredondamento: a soma fecha no centavo
+    const outros=premiacao.slice(0,-1).reduce((x,p)=>x+p.valor,0);
+    premiacao[premiacao.length-1].valor=cent(pote-outros);
+  }
+  const datas=sessions.map(s=>s.date).filter(Boolean).sort();
+  return{
+    year:data.temporada,champion:classificacao[0]?.name||"—",poteFinal:pote,
+    top5:classificacao.slice(0,5).map(s=>({name:s.name,points:s.points})),
+    noites:sessions.length,inicio:datas[0]||null,fim:datas[datas.length-1]||null,
+    movimentado:cent(sessions.reduce((x,s)=>x+(parseFloat(s.totalPote)||0),0)),
+    classificacao,saldo,premiacao,encerradaEm:new Date().toISOString().slice(0,10),
+  };
+}
+// Campeões até o ano do resumo (fixos de 2017-2025 + temporadas encerradas + a do resumo).
+function campeoesAte(r,historico){
+  const lista=[...CHAMPIONS_HISTORY,...(historico||[]).map(h=>({year:h.year,champion:h.champion}))];
+  if(!lista.some(c=>c.year===r.year))lista.push({year:r.year,champion:r.champion});
+  return lista.filter(c=>c.year<=r.year).sort((a,b)=>b.year-a.year);
+}
+const posEmoji=n=>n===1?"🥇":n===2?"🥈":n===3?"🥉":n===10?"🔟":String(n).split("").map(d=>d+"️⃣").join("");
+// Texto do fechamento para o WhatsApp (*negrito*, _itálico_).
+function textoTemporada(r,historico){
+  const SEP="━━━━━━━━━━━━━━━";
+  const dm=d=>d?fmtDate(d).slice(0,5):"?";
+  const cls=r.classificacao||[],camp=cls[0];
+  const L=[];
+  L.push("🃏 *POKER DO BULLYING* 🃏",`♠️♥️ *FECHAMENTO DA TEMPORADA ${r.year}* ♣️♦️`,"");
+  L.push(`📅 ${r.noites} noites de jogo, de ${dm(r.inicio)} a ${dm(r.fim)}`,`💸 R$ ${fmtBR(r.movimentado)} movimentados`,"");
+  L.push(SEP,`👑 *CAMPEÃO ${r.year}: ${String(r.champion).toUpperCase()}* 👑`);
+  if(camp)L.push(`${fmtPts(camp.points)} pontos · ${camp.jogou===r.noites?`jogou as ${r.noites} noites`:`jogou ${camp.jogou} de ${r.noites} noites`}`);
+  L.push(SEP,"","🏆 *CLASSIFICAÇÃO FINAL*","");
+  cls.forEach((s,i)=>L.push(`${posEmoji(i+1)} ${i<5?`*${s.name}*`:s.name} · ${fmtPts(s.points)} pts`));
+  L.push("",SEP,"",`💰 *POTE FINAL: R$ ${fmtBR(r.poteFinal)}*`,"_10% de cada noite, guardados o ano todo_","");
+  (r.premiacao||[]).forEach(p=>L.push(`${posEmoji(p.pos)} ${p.name} (${Math.round(p.pct*100)}%) ➜ *R$ ${fmtBR(p.valor)}*`));
+  L.push("",SEP,"","💵 *SALDO DA TEMPORADA*",`_ganhos menos gastos nas ${r.noites} noites, sem contar o pote final_`,"");
+  (r.saldo||[]).forEach(b=>L.push(b.saldo>0?`🟢 ${b.name} · +R$ ${fmtBR(b.saldo)}`:b.saldo<0?`🔴 ${b.name} · -R$ ${fmtBR(-b.saldo)}`:`⚪ ${b.name} · R$ 0,00`));
+  L.push("",SEP,"","🏆 *QUADRO DE CAMPEÕES*","");
+  const champs=campeoesAte(r,historico);
+  champs.forEach(c=>L.push(c.year===r.year?`👑 ${c.year} · *${c.champion}* 🆕`:`${c.year} · ${c.champion}`));
+  const tit={};champs.forEach(c=>{(tit[c.champion]=tit[c.champion]||[]).push(c.year);});
+  const rank=Object.entries(tit).map(([n,a])=>({n,a:a.sort((x,y)=>x-y)})).sort((x,y)=>y.a.length-x.a.length||y.a[y.a.length-1]-x.a[x.a.length-1]);
+  const niveis=[...new Set(rank.map(t=>t.a.length))];
+  L.push("","🎖️ *Títulos*");
+  rank.forEach(t=>L.push(`${["🥇","🥈","🥉"][niveis.indexOf(t.a.length)]||"▪️"} ${t.n} · ${t.a.length} (${t.a.join(", ")})`));
+  L.push("",SEP,"",`Valeu, turma! Obrigado pelas ${r.noites} noites de ${r.year}.`,`Que venha ${r.year+1}! 🃏♠️`);
+  return L.join("\n");
+}
+// Celular: abre a folha de compartilhar (WhatsApp). PC: copia o texto.
+async function compartilharTexto(txt){
+  const toque=window.matchMedia&&window.matchMedia("(pointer:coarse)").matches;
+  if(toque&&navigator.share){
+    try{await navigator.share({text:txt});return"compartilhado";}
+    catch(e){if(e&&e.name==="AbortError")return"cancelado";}
+  }
+  try{await navigator.clipboard.writeText(txt);return"copiado";}catch(e){}
+  const el=document.createElement("textarea");el.value=txt;el.style.position="fixed";el.style.opacity="0";
+  document.body.appendChild(el);el.select();
+  let ok=false;try{ok=document.execCommand("copy");}catch(e){}
+  document.body.removeChild(el);
+  return ok?"copiado":"erro";
 }
 
 // ── RECALC SESSION ─────────────────────────────────────────
@@ -1904,25 +1982,141 @@ function PageBackup({data,onRestore}){
   </div>);
 }
 
-// ── PAGE: NOVA TEMPORADA ───────────────────────────────────
-function PageTemporada({data,standings,poteFinal,onConfirm}){
-  const [conf,setConf]=useState(false);const [ano,setAno]=useState(new Date().getFullYear()+1);
-  const campeao=standings[0]?.name||"—";
-  const encerrar=()=>{
-    const hist=[...(data.historico||[]),{year:data.temporada||new Date().getFullYear(),champion:campeao,poteFinal,top5:standings.slice(0,5).map(s=>({name:s.name,points:s.points}))}];
-    onConfirm({sessions:[],players:[...data.players],poteFinal:0,historico:hist,temporada:ano});
-  };
-  return(<div>
-    <div style={{marginBottom:20}}><div style={nb.title}>Nova Temporada</div></div>
-    <div style={{maxWidth:480}}>
-      <div style={{...nb.card("#F97B6B"),marginBottom:12}}>
-        <div style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:14}}><span style={{fontSize:24}}>⚠️</span><div><div style={{fontWeight:900,fontSize:14,marginBottom:4}}>AÇÃO IRREVERSÍVEL</div><div style={{fontSize:12,fontWeight:700}}>Todas as partidas e pontuações serão zeradas. Os dados ficam no histórico.</div></div></div>
-        <div style={{...nb.card(),marginBottom:14}}><div style={{fontWeight:900,marginBottom:8}}>Será registrado no histórico:</div><div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><Av name={campeao} size={24}/><span style={{fontWeight:900}}>{campeao}</span> 👑</div><div style={{fontWeight:700,fontSize:12}}>Pote final: {fmt(poteFinal)}</div><div style={{fontWeight:700,fontSize:11,color:"#555",marginTop:2}}>Top 5: {standings.slice(0,5).map(s=>s.name).join(", ")}</div></div>
-        <div style={{marginBottom:14}}><label style={nb.label}>Ano da nova temporada</label><input style={{...nb.inp,width:100}} type="number" value={ano} onChange={e=>setAno(Number(e.target.value))}/></div>
-        {!conf?<button style={nb.btn("#000")} onClick={()=>setConf(true)}><span style={{color:"#F97B6B"}}>■</span> Encerrar Temporada</button>
-          :<div><div style={{...nb.tag("#F97B6B"),marginBottom:10}}>Tem certeza? Não pode ser desfeito.</div><div style={{display:"flex",gap:6}}><button style={nb.btn()} onClick={()=>setConf(false)}>Cancelar</button><button style={nb.btn("#000")} onClick={encerrar}><span style={{color:"#F97B6B"}}>■</span> Sim, começar {ano}</button></div></div>}
+// ── RESUMO DE UMA TEMPORADA (prévia do encerramento e aba Temporadas) ──
+function ResumoTemporada({r}){
+  const cls=r.classificacao||[],camp=cls[0];
+  const th={padding:"6px 4px",textAlign:"left",fontSize:10,fontWeight:900,textTransform:"uppercase",letterSpacing:1};
+  const td={padding:"7px 4px"};
+  return(<div style={{display:"flex",flexDirection:"column",gap:12}}>
+    <div style={{...nb.card("#000"),color:"#fff",display:"flex",alignItems:"center",gap:12}}>
+      <span style={{fontSize:34}}>👑</span>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:10,fontWeight:900,letterSpacing:2,color:"#FBBF24",textTransform:"uppercase"}}>Campeão {r.year}</div>
+        <div style={{fontSize:22,fontWeight:900,textTransform:"uppercase"}}>{r.champion}</div>
+        {camp&&<div style={{fontSize:11,fontWeight:700,color:"#ccc"}}>{fmtPts(camp.points)} pts · jogou {camp.jogou} de {r.noites} noites</div>}
       </div>
     </div>
+    <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+      <span style={nb.tag("#7C6FF7")}>{r.noites} noites</span>
+      {r.inicio&&<span style={nb.tag("#e5e5e5")}>{fmtDate(r.inicio)} a {fmtDate(r.fim)}</span>}
+      <span style={nb.tag("#4FC9A4")}>R$ {fmtBR(r.movimentado)} movimentados</span>
+    </div>
+    <div className="grid-2" style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,alignItems:"start"}}>
+      <div style={nb.card("#FBBF24")}>
+        <div style={{...nb.label,fontSize:12,marginBottom:8}}>💰 Pote final · R$ {fmtBR(r.poteFinal)}</div>
+        {(r.premiacao||[]).map(p=>(<div key={p.pos} style={{display:"flex",alignItems:"center",gap:8,padding:"7px 0",borderBottom:"2px dashed rgba(0,0,0,.25)"}}>
+          <span style={{width:28,fontSize:16}}>{posEmoji(p.pos)}</span>
+          <span style={{flex:1,fontWeight:900,fontSize:13}}>{p.name} <span style={{fontSize:10,color:"#555"}}>{Math.round(p.pct*100)}%</span></span>
+          <span style={{...nb.tag("#fff"),fontSize:12}}>R$ {fmtBR(p.valor)}</span>
+        </div>))}
+      </div>
+      <div style={nb.card()}>
+        <div style={{...nb.label,fontSize:12,marginBottom:8}}>🏆 Classificação final</div>
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
+          <thead><tr style={{borderBottom:B}}><th style={th}>#</th><th style={th}>Jogador</th><th style={th}>Pts</th><th style={th}>V</th><th style={th}>Noites</th></tr></thead>
+          <tbody>{cls.map((s,i)=>(<tr key={s.name} style={{borderBottom:"2px dashed #ccc"}}>
+            <td style={{...td,fontWeight:900,color:"#888"}}>{i<3?posEmoji(i+1):i+1}</td>
+            <td style={{...td,fontWeight:900}}>{s.name}</td>
+            <td style={td}><span style={nb.tag("#FBBF24")}>{fmtPts(s.points)}</span></td>
+            <td style={{...td,fontWeight:900}}>{s.vitorias}</td>
+            <td style={{...td,fontWeight:700,color:"#555"}}>{s.jogou}</td>
+          </tr>))}</tbody>
+        </table>
+      </div>
+    </div>
+    <div style={nb.card()}>
+      <div style={{...nb.label,fontSize:12,marginBottom:8}}>💵 Saldo da temporada <span style={{color:"#555"}}>(sem o pote final)</span></div>
+      <div className="grid-2" style={{display:"grid",gridTemplateColumns:"1fr 1fr",columnGap:16}}>
+        {(r.saldo||[]).map(b=>(<div key={b.name} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:"2px dashed #ccc"}}>
+          <span style={{fontWeight:900}}>{b.name}</span>
+          <span style={nb.tag(b.saldo>=0?"#4FC9A4":"#F97B6B")}>{b.saldo>0?"+":b.saldo<0?"-":""}R$ {fmtBR(Math.abs(b.saldo))}</span>
+        </div>))}
+      </div>
+    </div>
+  </div>);
+}
+
+// ── PAGE: ENCERRAR TEMPORADA (admin) ───────────────────────
+function PageTemporada({data,onConfirm}){
+  const [ano,setAno]=useState((Number(data.temporada)||new Date().getFullYear())+1);
+  const [baixou,setBaixou]=useState(false);
+  const [conf,setConf]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [msg,setMsg]=useState(null);
+  const r=resumoTemporada(data);
+  const jaEncerrada=(data.historico||[]).some(h=>h.year===data.temporada);
+  const vazia=!(data.sessions||[]).length;
+  const anoOk=Number(ano)>Number(data.temporada);
+  const compartilhar=async()=>{
+    const res=await compartilharTexto(textoTemporada(r,data.historico));
+    if(res==="copiado")setMsg({tipo:"ok",txt:"Texto copiado! É só colar no WhatsApp."});
+    else if(res==="erro")setMsg({tipo:"erro",txt:"Não consegui copiar o texto."});
+  };
+  const baixar=()=>{
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+    a.download=`poker-bullying-temporada-${data.temporada}-final.json`;
+    document.body.appendChild(a);a.click();document.body.removeChild(a);
+    setBaixou(true);
+  };
+  const encerrar=async()=>{
+    if(busy)return;setBusy(true);setMsg(null);
+    const novo={sessions:[],players:[...(data.players||[])],poteFinal:0,historico:[...(data.historico||[]),r],temporada:Number(ano),timer:{...TIMER_INIT}};
+    const res=await onConfirm(novo,data);
+    setBusy(false);
+    if(!res.ok){setConf(false);setMsg({tipo:"erro",txt:res.txt});}
+  };
+  if(vazia||jaEncerrada)return(<div>
+    <div style={{marginBottom:20}}><div style={nb.title}>Encerrar Temporada</div></div>
+    <div style={{...nb.card("#e5e5e5"),maxWidth:480,fontWeight:700}}>{jaEncerrada?`A temporada ${data.temporada} já foi encerrada. Veja na aba Temporadas.`:`A temporada ${data.temporada} ainda não tem partidas. Não há o que encerrar.`}</div>
+  </div>);
+  return(<div>
+    <div style={{marginBottom:20}}>
+      <div style={nb.title}>Encerrar Temporada {data.temporada}</div>
+      <div style={nb.sub}>Confira o resumo, compartilhe e encerre</div>
+    </div>
+    <ResumoTemporada r={r}/>
+    <div style={{...nb.card("#F97B6B"),marginTop:16,maxWidth:560}}>
+      <div style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:14}}><span style={{fontSize:24}}>⚠️</span><div><div style={{fontWeight:900,fontSize:14,marginBottom:4}}>AÇÃO IRREVERSÍVEL</div><div style={{fontSize:12,fontWeight:700}}>As partidas e o pote voltam a zero. O resumo acima fica guardado na aba Temporadas e o campeão entra no quadro de Campeões.</div></div></div>
+      <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:14}}>
+        <button style={nb.btnFull("#4FC9A4")} onClick={compartilhar}>📲 1. Compartilhar no WhatsApp</button>
+        <button style={nb.btnFull(baixou?"#fff":"#FBBF24")} onClick={baixar}>{baixou?"✓ Backup baixado":"💾 2. Baixar backup da temporada"}</button>
+      </div>
+      <div style={{marginBottom:14}}><label style={nb.label}>Ano da nova temporada</label><input style={{...nb.inp,width:100}} type="number" value={ano} onChange={e=>setAno(e.target.value)}/></div>
+      {!baixou&&<div style={{fontSize:11,fontWeight:700,marginBottom:10}}>Baixe o backup (passo 2) para liberar o encerramento.</div>}
+      {baixou&&!anoOk&&<div style={{fontSize:11,fontWeight:700,marginBottom:10}}>O ano da nova temporada tem que ser depois de {data.temporada}.</div>}
+      {!conf
+        ?<button style={{...nb.btn("#000"),color:"#fff",opacity:baixou&&anoOk?1:0.4,cursor:baixou&&anoOk?"pointer":"not-allowed"}} disabled={!baixou||!anoOk} onClick={()=>setConf(true)}><span style={{color:"#F97B6B"}}>■</span> 3. Encerrar {data.temporada} e começar {ano}</button>
+        :<div><div style={{...nb.tag("#fff"),marginBottom:10}}>Tem certeza? Não pode ser desfeito.</div><div style={{display:"flex",gap:6,flexWrap:"wrap"}}><button style={nb.btn()} disabled={busy} onClick={()=>setConf(false)}>Cancelar</button><button style={{...nb.btn("#000"),color:"#fff"}} disabled={busy} onClick={encerrar}><span style={{color:"#F97B6B"}}>■</span> {busy?"Salvando...":`Sim, encerrar ${data.temporada}`}</button></div></div>}
+    </div>
+    {msg&&<div style={{...nb.tag(msg.tipo==="ok"?"#4FC9A4":"#F97B6B"),marginTop:10,display:"block",maxWidth:560,fontSize:11}}>{msg.txt}</div>}
+  </div>);
+}
+
+// ── PAGE: TEMPORADAS ANTERIORES (todos) ────────────────────
+function PageTemporadas({historico}){
+  const lista=[...(historico||[])].sort((a,b)=>b.year-a.year);
+  const [aberta,setAberta]=useState(lista[0]?.year);
+  const [msg,setMsg]=useState(null);
+  const compartilhar=async h=>{
+    const res=await compartilharTexto(textoTemporada(h,historico));
+    if(res==="copiado"){setMsg({ano:h.year,txt:"Texto copiado! É só colar no WhatsApp."});setTimeout(()=>setMsg(null),3000);}
+    else if(res==="erro")setMsg({ano:h.year,txt:"Não consegui copiar o texto."});
+  };
+  return(<div>
+    <div style={{marginBottom:20}}><div style={nb.title}>Temporadas</div><div style={nb.sub}>Temporadas encerradas</div></div>
+    {!lista.length&&<div style={{...nb.card(),maxWidth:480,fontWeight:700}}>Nenhuma temporada encerrada ainda. Ela aparece aqui quando o admin encerrar a temporada.</div>}
+    {lista.map(h=>(<div key={h.year} style={{marginBottom:16}}>
+      <button onClick={()=>setAberta(aberta===h.year?null:h.year)} style={{...nb.btnFull(aberta===h.year?"#FBBF24":"#fff"),justifyContent:"space-between",padding:"12px 14px",fontSize:13}}>
+        <span>{aberta===h.year?"▾":"▸"} Temporada {h.year}</span><span>👑 {h.champion}</span>
+      </button>
+      {aberta===h.year&&<div style={{marginTop:12}}>
+        {h.classificacao?<ResumoTemporada r={h}/>:<div style={{...nb.card(),fontWeight:700}}>Pote final: {fmt(h.poteFinal||0)}. Top 5: {(h.top5||[]).map(s=>s.name).join(", ")}</div>}
+        {h.classificacao&&<button style={{...nb.btn("#4FC9A4"),marginTop:12}} onClick={()=>compartilhar(h)}>📲 Compartilhar no WhatsApp</button>}
+        {msg&&msg.ano===h.year&&<div style={{...nb.tag("#4FC9A4"),marginTop:10,display:"block",maxWidth:480,fontSize:11}}>{msg.txt}</div>}
+      </div>}
+    </div>))}
+    <div style={{...nb.cardSm("#f0ebe0"),marginTop:8,fontSize:11,fontWeight:700,color:"#555"}}>2017 a 2025: só temos o campeão de cada ano. Veja em Campeões.</div>
   </div>);
 }
 
@@ -1994,7 +2188,12 @@ function App(){
       const d=defaultState();setData(d);await fbSet(d);
     }else{
       const loaded=r.sessions?r:{...defaultState(),...r};
-      const bkp=getLocalBackup();
+      let bkp=getLocalBackup();
+      // Cópia local de outra temporada (aparelho que não viu o encerramento): não serve para comparar nem restaurar.
+      if(bkp&&bkp.data.temporada!=null&&loaded.temporada!=null&&bkp.data.temporada!==loaded.temporada){
+        try{localStorage.removeItem("poker-bullying-backup");localStorage.removeItem("poker-bullying-backup-ts");}catch(e){}
+        bkp=null;
+      }
       if(authSalvo()&&bkp&&bkp.data.sessions?.length>(loaded.sessions?.length||0)+3){
         const dtServer=ultimaPartidaStr(loaded.sessions);
         const dtLocal=ultimaPartidaStr(bkp.data.sessions);
@@ -2096,14 +2295,33 @@ function App(){
   const balance=calcBalance(sessions,players);
   const isAdmin=mode==="admin";
 
+  // Encerrar temporada: grava o documento inteiro, mas só se o servidor ainda estiver igual
+  // ao que a tela mostra (mesma versão). A tela só muda depois que o servidor confirmar.
+  const encerrarTemporada=async(novo,base)=>{
+    setSaving(true);
+    try{
+      const atual=await fbRead();
+      if(!atual||!atual.data)return{ok:false,txt:"Sem conexão com o servidor. Nada mudou."};
+      const srv=atual.data;
+      if(srv.temporada!==base.temporada||(srv.sessions||[]).length!==(base.sessions||[]).length||cent(srv.poteFinal||0)!==cent(base.poteFinal||0))
+        return{ok:false,txt:"Os dados do servidor mudaram desde que esta tela abriu. Feche e abra o app de novo antes de encerrar."};
+      const res=await fbWrite(novo,{updateTime:atual.updateTime});
+      if(!res.ok)return{ok:false,txt:res.negado?"NÃO SALVOU: entre de novo como admin e tente outra vez.":res.conflito?"Alguém salvou algo agora mesmo. Feche e abra o app e tente de novo.":"NÃO SALVOU. Nada mudou no servidor. Verifique a internet e tente de novo."};
+      setData(novo);
+      try{localStorage.removeItem("poker-bullying-backup");localStorage.removeItem("poker-bullying-backup-ts");}catch(e){}
+      setPage("temporadas");
+      return{ok:true};
+    }finally{setSaving(false);}
+  };
+
   const PAGES=[
     {id:"home",label:"Dashboard",icon:"◈"},{id:"classificacao",label:"Classificação",icon:"◎"},
     {id:"saldo",label:"Saldo",icon:"◐"},{id:"acerto",label:"Acerto",icon:"◑"},
     {id:"partidas",label:"Partidas",icon:"◫"},{id:"pote",label:"Pote Final",icon:"◉"},
-    {id:"campeoes",label:"Campeões",icon:"★"},{id:"jogadores",label:"Jogadores",icon:"◍"},
+    {id:"campeoes",label:"Campeões",icon:"★"},{id:"temporadas",label:"Temporadas",icon:"▤"},{id:"jogadores",label:"Jogadores",icon:"◍"},
     {id:"auditoria",label:"Auditoria",icon:"◧"},{id:"timer",label:"Timer",icon:"⏱"},
     {id:"cuia",label:"CuIA",icon:"🤖"},
-    ...(isAdmin?[{id:"nova",label:"Nova Partida",icon:"⊕"},{id:"backup",label:"Backup",icon:"💾"},{id:"temporada",label:"Nova Temporada",icon:"↺"}]:[]),
+    ...(isAdmin?[{id:"nova",label:"Nova Partida",icon:"⊕"},{id:"backup",label:"Backup",icon:"💾"},{id:"temporada",label:"Encerrar Temporada",icon:"↺"}]:[]),
   ];
 
   return(<div style={{display:"flex",minHeight:"100vh",background:BG,fontFamily:"'Arial Black',Arial,sans-serif",color:"#000",fontSize:13}}>
@@ -2146,13 +2364,14 @@ function App(){
       {page==="partidas"&&<PagePartidas sessions={sessions} isAdmin={isAdmin} onDelete={id=>{update(prev=>{const s=prev.sessions.find(x=>x.id===id);return{...prev,sessions:prev.sessions.filter(x=>x.id!==id),poteFinal:Math.max(0,prev.poteFinal-(s?.poteFinalVal||0))};});}} onEdit={handleEditSession}/>}
       {page==="pote"&&<PagePote poteFinal={poteFinal} isAdmin={isAdmin} onEdit={v=>update(prev=>({...prev,poteFinal:v}))}/>}
       {page==="campeoes"&&<PageCampeoes standings={standings} poteFinal={poteFinal} historico={historico} temporada={temporada}/>}
+      {page==="temporadas"&&<PageTemporadas historico={historico}/>}
       {page==="jogadores"&&<PageJogadores players={players} isAdmin={isAdmin} onAdd={name=>update(prev=>prev.players.includes(name)?prev:({...prev,players:[...prev.players,name]}))}/>}
       {page==="auditoria"&&<PageAuditoria sessions={sessions} players={players}/>}
       {page==="timer"&&<PageTimer timer={data.timer} onUpdate={updateTimer}/>}
       {page==="cuia"&&<PageCuia/>}
       {page==="backup"&&isAdmin&&<PageBackup data={data} onRestore={novo=>{update(()=>novo);}}/>}
       {page==="nova"&&isAdmin&&<PageNova players={players} onSave={sess=>{update(prev=>prev.sessions.some(s=>s.id===sess.id)?prev:({...prev,sessions:[...prev.sessions,sess],poteFinal:prev.poteFinal+(sess.poteFinalVal||0)}));setPage("partidas");}}/>}
-      {page==="temporada"&&isAdmin&&<PageTemporada data={data} standings={standings} poteFinal={poteFinal} onConfirm={novoState=>{setSaving(true);setData(novoState);fbSet(novoState).then(ok=>{setSaving(false);if(!ok)alert("NÃO SALVOU a nova temporada no servidor.\n\nVerifique a internet e tente de novo.");});try{localStorage.removeItem("poker-bullying-backup");localStorage.removeItem("poker-bullying-backup-ts");}catch(e){}setPage("home");}}/>}
+      {page==="temporada"&&isAdmin&&<PageTemporada data={data} onConfirm={encerrarTemporada}/>}
     </main>
 
     {/* ── MOBILE BOTTOM NAV ── */}
@@ -2177,7 +2396,7 @@ function App(){
 
     {/* ── MOBILE ADMIN BUTTON ── */}
     {!isAdmin&&<button className="mobile-admin-btn" onClick={()=>setShowLogin(true)} style={{display:"none",position:"fixed",bottom:70,right:16,width:44,height:44,background:"#7C6FF7",border:B,borderRadius:"50%",boxShadow:SH,cursor:"pointer",fontSize:16,fontWeight:900,zIndex:101,alignItems:"center",justifyContent:"center"}}>▶</button>}
-    {isAdmin&&<button className="mobile-admin-btn" onClick={()=>setPage("nova")} style={{display:"none",position:"fixed",bottom:70,right:16,width:52,height:52,background:"#4FC9A4",border:B,borderRadius:R,boxShadow:SH,cursor:"pointer",fontSize:11,fontWeight:900,zIndex:101,alignItems:"center",justifyContent:"center",flexDirection:"column",gap:2,textTransform:"uppercase",letterSpacing:0.5}}><span style={{fontSize:18}}>⊕</span><span style={{fontSize:8}}>Nova</span></button>}
+    {isAdmin&&page!=="temporada"&&<button className="mobile-admin-btn" onClick={()=>setPage("nova")} style={{display:"none",position:"fixed",bottom:70,right:16,width:52,height:52,background:"#4FC9A4",border:B,borderRadius:R,boxShadow:SH,cursor:"pointer",fontSize:11,fontWeight:900,zIndex:101,alignItems:"center",justifyContent:"center",flexDirection:"column",gap:2,textTransform:"uppercase",letterSpacing:0.5}}><span style={{fontSize:18}}>⊕</span><span style={{fontSize:8}}>Nova</span></button>}
   </div>);
 }
 
